@@ -19,12 +19,15 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from gate.gate_config import get_live_gate_params
+from gate.gate_config import DEFAULT_MAX_RUN_TICK_GAP_US, get_live_gate_params
 from gate.gate_core import (
+    CLAMP_CAUSE_AR2_REVERSE,
+    CLAMP_CAUSE_W_MAX_SPEED,
     GATE_CORE_VERSION,
     GateInputs,
     GateState,
     Mode,
+    Proposal,
     Reason,
     RESET_SOURCE_OPERATOR,
     initial_state,
@@ -36,6 +39,7 @@ from ros2.qerra_gate_node import (
     DEFAULT_CMD_TYPE,
     DEFAULT_CMD_VEL_IN_TYPE,
     DEFAULT_CMD_VEL_OUT_TYPE,
+    DEFAULT_MAX_RUN_TICK_GAP_MS,
     DEFAULT_TRACK_WIDTH_M,
     DEFAULT_WHEEL_RADIUS_M,
     DEFAULT_ROBOT_HALF_WIDTH_M,
@@ -51,6 +55,7 @@ from ros2.qerra_gate_node import (
     open_node_flight_logger,
     process_laser_scan,
     require_ros2,
+    should_skip_stale_run_state,
     twist_to_proposal,
     twist_to_wheel_speeds,
     validate_cmd_vel_types,
@@ -64,15 +69,108 @@ class TestGateRos2Translators(unittest.TestCase):
 
     def test_version_and_import_guard(self) -> None:
         """Confirms node/core version metadata and that require_ros2 fails loudly on Windows."""
-        self.assertEqual(NODE_VERSION, "0.4.0")
-        self.assertEqual(GATE_CORE_VERSION, "0.6")
+        self.assertEqual(NODE_VERSION, "0.5.0")
+        self.assertEqual(GATE_CORE_VERSION, "0.7")
         self.assertEqual(DEFAULT_HSR_TOPIC, "/hsr/telemetry")
         self.assertEqual(DEFAULT_CMD_VEL_IN_TYPE, "twist")
         self.assertEqual(DEFAULT_CMD_VEL_OUT_TYPE, "twist")
         self.assertEqual(DEFAULT_CMD_TYPE, "twist")
+        self.assertEqual(DEFAULT_MAX_RUN_TICK_GAP_MS, -1.0)
         if not ROS2_AVAILABLE:
             with self.assertRaises(RuntimeError):
                 require_ros2()
+
+    def test_should_skip_stale_run_state_matrix(self) -> None:
+        """Skips ONLY late/negative-elapsed Mode.RUN state frames; TRIPPED/AWAITING_RESET publish."""
+        limit = 180_000
+        cases = [
+            (Mode.RUN, 0, False),
+            (Mode.RUN, limit, False),
+            (Mode.RUN, limit + 1, True),
+            (Mode.RUN, 5_000_000, True),
+            (Mode.RUN, -1, True),
+            (Mode.TRIPPED, 0, False),
+            (Mode.TRIPPED, limit, False),
+            (Mode.TRIPPED, limit + 1, False),
+            (Mode.TRIPPED, 5_000_000, False),
+            (Mode.TRIPPED, -1, False),
+            (Mode.AWAITING_RESET, 0, False),
+            (Mode.AWAITING_RESET, limit, False),
+            (Mode.AWAITING_RESET, limit + 1, False),
+            (Mode.AWAITING_RESET, 5_000_000, False),
+            (Mode.AWAITING_RESET, -1, False),
+        ]
+        for mode, elapsed_us, expected in cases:
+            with self.subTest(mode=mode, elapsed_us=elapsed_us):
+                self.assertEqual(should_skip_stale_run_state(mode, elapsed_us, limit), expected)
+
+    def test_format_gate_state_json_clamp_cause_telemetry(self) -> None:
+        """Verifies clamp_cause serialization across RUN, clamped, FAULT, log failure, and legacy dicts."""
+        params = get_live_gate_params(lidar_n_expected=5, hsr_required=False)
+        s_run = GateState(mode=Mode.RUN, last_tick_us=100_000 - 32_000)
+
+        # In-envelope RUN -> null
+        res_ok = step(s_run, params, GateInputs(
+            sim_time_us=100_000,
+            proposal=Proposal(seq=1, sim_stamp_us=100_000, left_urad_s=2_000_000, right_urad_s=2_000_000),
+            ranges_m=[2.0] * 5,
+            lidar_stamp_us=100_000,
+        ))
+        data_ok = json.loads(format_gate_state_json(res_ok.state, res_ok.record))
+        self.assertIn("clamp_cause", data_ok)
+        self.assertIsNone(data_ok["clamp_cause"])
+
+        # Over-speed RUN -> w_max_speed
+        res_spd = step(res_ok.state, params, GateInputs(
+            sim_time_us=132_000,
+            proposal=Proposal(seq=2, sim_stamp_us=132_000, left_urad_s=4_000_000, right_urad_s=2_000_000),
+            ranges_m=[2.0] * 5,
+            lidar_stamp_us=132_000,
+        ))
+        data_spd = json.loads(format_gate_state_json(res_spd.state, res_spd.record))
+        self.assertIn("CLAMPED", data_spd["events"])
+        self.assertEqual(data_spd["clamp_cause"], CLAMP_CAUSE_W_MAX_SPEED)
+
+        # Reverse RUN -> ar2_reverse
+        res_rev = step(res_spd.state, params, GateInputs(
+            sim_time_us=164_000,
+            proposal=Proposal(seq=3, sim_stamp_us=164_000, left_urad_s=-500_000, right_urad_s=1_000_000),
+            ranges_m=[2.0] * 5,
+            lidar_stamp_us=164_000,
+        ))
+        data_rev = json.loads(format_gate_state_json(res_rev.state, res_rev.record))
+        self.assertIn("CLAMPED", data_rev["events"])
+        self.assertEqual(data_rev["clamp_cause"], CLAMP_CAUSE_AR2_REVERSE)
+
+        # FAULT latch -> null even if result_record carries a clamp_cause
+        data_fault = json.loads(format_gate_state_json(
+            res_rev.state,
+            res_rev.record,
+            fault_latched=True,
+            fault_reason="boom",
+        ))
+        self.assertEqual(data_fault["mode"], "FAULT")
+        self.assertIn("clamp_cause", data_fault)
+        self.assertIsNone(data_fault["clamp_cause"])
+
+        # log_write_failed -> TRIPPED and null clamp_cause even if result_record carries one
+        data_logfail = json.loads(format_gate_state_json(
+            res_rev.state,
+            res_rev.record,
+            log_write_failed=True,
+        ))
+        self.assertEqual(data_logfail["mode"], "TRIPPED")
+        self.assertEqual(data_logfail["reason"], Reason.TRIP_LOG_FAILURE)
+        self.assertIn("clamp_cause", data_logfail)
+        self.assertIsNone(data_logfail["clamp_cause"])
+
+        # Legacy dict without clamp_cause -> null
+        data_legacy = json.loads(format_gate_state_json(
+            res_ok.state,
+            {"reason": "PASS", "events": []},
+        ))
+        self.assertIn("clamp_cause", data_legacy)
+        self.assertIsNone(data_legacy["clamp_cause"])
 
     def test_validate_cmd_vel_types_valid_combinations(self) -> None:
         """Verifies valid cmd_vel_in_type and cmd_vel_out_type combinations."""
@@ -203,11 +301,10 @@ class TestGateRos2Translators(unittest.TestCase):
         logger = MockLogger()
         sock = MockSocket()
 
-        # Simulate destroy_node() pattern
         try:
             mock_pub.publish(None)
         except Exception:
-            pass  # Suppress courtesy zero publication error
+            pass
 
         try:
             logger.close()
@@ -491,6 +588,23 @@ class TestGateRos2Translators(unittest.TestCase):
         self.assertEqual(DEFAULT_LIDAR_PERIOD_MS, 32.0)
         self.assertEqual(DEFAULT_LIDAR_STALE_MS, 96.0)
 
+    def test_max_run_tick_gap_configuration_and_telemetry(self) -> None:
+        """Verifies default auto scaling and telemetry serialization for max_run_tick_gap_us."""
+        params_sim = get_live_gate_params(lidar_n_expected=5, dt_us=32_000)
+        self.assertEqual(params_sim.max_run_tick_gap_us, DEFAULT_MAX_RUN_TICK_GAP_US)
+        self.assertEqual(params_sim.max_run_tick_gap_us, 180_000)
+
+        params_10hz = get_live_gate_params(lidar_n_expected=5, dt_us=100_000)
+        self.assertEqual(params_10hz.max_run_tick_gap_us, 300_000)
+
+        res = step(initial_state(), params_sim, GateInputs(sim_time_us=100_000))
+        data = json.loads(format_gate_state_json(
+            res.state,
+            res.record,
+            max_run_tick_gap_us=params_sim.max_run_tick_gap_us,
+        ))
+        self.assertEqual(data["max_run_tick_gap_us"], 180_000)
+
     def test_10hz_dt_us_scales_max_tick_gap_and_allows_dwell_recovery(self) -> None:
         """Regression test for 10 Hz dwell scaling."""
         dt_10hz = 100_000
@@ -504,6 +618,7 @@ class TestGateRos2Translators(unittest.TestCase):
         )
         self.assertEqual(params.dt_us, 100_000)
         self.assertEqual(params.max_tick_gap_us, 200_000)
+        self.assertEqual(params.max_run_tick_gap_us, 300_000)
 
         state = initial_state()
         ranges = [2.0] * 5
@@ -554,7 +669,7 @@ class TestGateRos2Translators(unittest.TestCase):
             logger = GateLogger(
                 filepath=log_path,
                 run_id="test_run_p7",
-                gate_version="0.4",
+                gate_version=GATE_CORE_VERSION,
                 manifest=manifest,
             )
 
@@ -613,12 +728,10 @@ class TestGateRos2Translators(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             base_path = os.path.join(tmpdir, "node_audit.jsonl")
 
-            # Disabled paths return None without creating files
             lg_none, _, rot_none = open_node_flight_logger("none", run_id="r0", params=params)
             self.assertIsNone(lg_none)
             self.assertFalse(rot_none)
 
-            # First run: writes 3 ticks to base_path
             logger1, path1, rot1 = open_node_flight_logger(base_path, run_id="run1", params=params)
             self.assertFalse(rot1)
             self.assertEqual(path1, base_path)
@@ -630,7 +743,6 @@ class TestGateRos2Translators(unittest.TestCase):
                 logger1.append(res.record, wall_ns=sim_t * 1_000)
             logger1.close()
 
-            # Second run (node restart with identical base_path): must rotate to .1.jsonl
             logger2, path2, rot2 = open_node_flight_logger(base_path, run_id="run2", params=params)
             self.assertTrue(rot2)
             self.assertEqual(path2, os.path.join(tmpdir, "node_audit.1.jsonl"))
@@ -642,7 +754,6 @@ class TestGateRos2Translators(unittest.TestCase):
                 logger2.append(res.record, wall_ns=sim_t * 1_000)
             logger2.close()
 
-            # Both logs must pass cryptographic audit and bit-for-bit replay
             audit1 = verify_log_file(path1)
             self.assertTrue(audit1.is_valid, audit1.error_message)
             self.assertEqual(audit1.total_records, 3)
@@ -686,7 +797,6 @@ class TestHsrReceiverAndReflexIntegration(unittest.TestCase):
         dt_us = 32_000
         sim_t = 100_000
 
-        # Push initial valid CLEAR payload conforming to v0.4.0 3-vector contract
         payload_clear = json.dumps({
             "obs_id": 1,
             "t_obs_us": sim_t,
@@ -703,7 +813,6 @@ class TestHsrReceiverAndReflexIntegration(unittest.TestCase):
         self.assertEqual(stamp, sim_t)
         self.assertEqual(rx.packets_drained_total, 1)
 
-        # 1. Drive gate core through dwell
         state = initial_state()
         for seq in range(1, 36):
             sim_t += dt_us
@@ -730,7 +839,6 @@ class TestHsrReceiverAndReflexIntegration(unittest.TestCase):
 
         self.assertEqual(state.mode, Mode.AWAITING_RESET)
 
-        # 2. Operator reset accepted -> RUN
         sim_t += dt_us
         rx.push(json.dumps({
             "obs_id": 38,
@@ -754,7 +862,6 @@ class TestHsrReceiverAndReflexIntegration(unittest.TestCase):
         state = res_reset.state
         self.assertEqual(state.mode, Mode.RUN)
 
-        # 3. Push acute distress payload -> Gate trips TRIP_HSR_CRITICAL
         sim_t += dt_us
         payload_distress = json.dumps({
             "obs_id": 39,
