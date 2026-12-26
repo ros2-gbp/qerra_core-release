@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Marussa Metocharaki
 """QERRA ROS 2 supervisory gate node.
 
-Provides standard ROS 2 node wrapping around the deterministic gate_core.py v0.6
+Provides standard ROS 2 node wrapping around the deterministic gate_core.py v0.7
 engine, alongside pure-Python kinematic, lidar, and HSR reflex translators that
 execute independently on hosts without ROS 2 installed.
 """
@@ -13,7 +13,7 @@ import math
 from dataclasses import asdict
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from gate.gate_config import get_live_gate_params
+from gate.gate_config import DEFAULT_MAX_RUN_TICK_GAP_US, get_live_gate_params
 from gate.gate_core import (
     GATE_CORE_VERSION,
     GateInputs,
@@ -33,7 +33,7 @@ from gate.gate_link import DEFAULT_STATE_PORT, create_state_sender, send_state
 from gate.gate_log import GateLogger, capture_harness_manifest, resolve_unique_log_path
 from ros2.hsr_receiver import HsrReceiver
 
-NODE_VERSION = "0.4.0"
+NODE_VERSION = "0.5.0"
 
 # Command velocity message interface types ('twist' or 'twist_stamped')
 DEFAULT_CMD_VEL_IN_TYPE: str = "twist"
@@ -57,6 +57,9 @@ DEFAULT_T_REACT_MS: float = 96.0
 # Physical 10 Hz hardware profile: lidar_period_ms = 100.0, lidar_stale_ms = 300.0, t_react_ms = 160.0
 DEFAULT_LIDAR_PERIOD_MS: float = 32.0
 DEFAULT_LIDAR_STALE_MS: float = 96.0
+
+# Mode.RUN overrun freeze limit parameter (-1.0 = auto: max(180 ms, 3 * dt); 0.0 = disabled)
+DEFAULT_MAX_RUN_TICK_GAP_MS: float = -1.0
 
 # Odometry freshness watchdog ceiling (100 ms)
 DEFAULT_ODOM_STALE_US: int = 100_000
@@ -96,11 +99,26 @@ except ImportError as exc:
 
 
 # ----------------------------------------------------------------------------
-# Pure Kinematic Translators (Zero ROS 2 Dependencies)
+# Pure Kinematic Translators & Guards (Zero ROS 2 Dependencies)
 # ----------------------------------------------------------------------------
 def _is_real_number(x: Any) -> bool:
     """Predicate: true for finite int/float, strictly rejecting bool."""
     return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+def should_skip_stale_run_state(
+    mode: Mode,
+    elapsed_us: int,
+    gap_limit_us: int,
+) -> bool:
+    """
+    Pure predicate: returns True when a /gate/state frame must be skipped
+    after a mid-tick stall or clock regression.
+
+    Skips ONLY Mode.RUN frames (which claim motion may proceed). Late
+    TRIPPED and AWAITING_RESET frames remain true and continue publishing.
+    """
+    return mode == Mode.RUN and (elapsed_us < 0 or elapsed_us > gap_limit_us)
 
 
 def validate_cmd_vel_types(
@@ -444,6 +462,7 @@ def format_gate_state_json(
     t_react_us: int = 96_000,
     lidar_stale_us: int = 96_000,
     lidar_period_us: int = 32_000,
+    max_run_tick_gap_us: int = DEFAULT_MAX_RUN_TICK_GAP_US,
     flight_log_active: bool = False,
     flight_log_seq: Optional[int] = None,
     log_write_failed: bool = False,
@@ -466,6 +485,7 @@ def format_gate_state_json(
         mode_str = "FAULT"
         reason_str = f"NODE_FAULT_LATCHED: {fault_reason}"
         events_list = []
+        clamp_cause_val = None
         left_urad = 0
         right_urad = 0
         meas_left_urad = None
@@ -475,6 +495,7 @@ def format_gate_state_json(
         mode_str = "TRIPPED"
         reason_str = Reason.TRIP_LOG_FAILURE
         events_list = []
+        clamp_cause_val = None
         left_urad = 0
         right_urad = 0
         meas_left_urad = None
@@ -485,6 +506,7 @@ def format_gate_state_json(
         reason_str = result_record.get("reason")
         events_raw = result_record.get("events", [])
         events_list = list(events_raw) if isinstance(events_raw, (list, tuple)) else []
+        clamp_cause_val = result_record.get("clamp_cause")
         left_urad = result_record.get("cmd_left_urad_s")
         right_urad = result_record.get("cmd_right_urad_s")
         inputs_rec = result_record.get("inputs", {}) if isinstance(result_record.get("inputs"), dict) else {}
@@ -503,11 +525,13 @@ def format_gate_state_json(
         "mode": mode_str,
         "reason": reason_str,
         "events": events_list,
+        "clamp_cause": clamp_cause_val,
         "d_stop_mm": result_record.get("d_stop_mm"),
         "lidar_min_mm": result_record.get("lidar_min_mm"),
         "t_react_us": t_react_us,
         "lidar_stale_us": lidar_stale_us,
         "lidar_period_us": lidar_period_us,
+        "max_run_tick_gap_us": max_run_tick_gap_us,
         "flight_log_active": flight_log_active,
         "flight_log_seq": flight_log_seq,
         "hsr_status": result_record.get("hsr_status"),
@@ -571,6 +595,7 @@ if ROS2_AVAILABLE:
             self.declare_parameter("t_react_ms", DEFAULT_T_REACT_MS)
             self.declare_parameter("lidar_period_ms", DEFAULT_LIDAR_PERIOD_MS)
             self.declare_parameter("lidar_stale_ms", DEFAULT_LIDAR_STALE_MS)
+            self.declare_parameter("max_run_tick_gap_ms", DEFAULT_MAX_RUN_TICK_GAP_MS)
             self.declare_parameter("flight_log_path", "")
             self.declare_parameter("hsr_source", "udp")
             self.declare_parameter("hsr_topic", DEFAULT_HSR_TOPIC)
@@ -599,6 +624,7 @@ if ROS2_AVAILABLE:
             self._t_react_ms = float(self.get_parameter("t_react_ms").value)
             self._lidar_period_ms = float(self.get_parameter("lidar_period_ms").value)
             self._lidar_stale_ms = float(self.get_parameter("lidar_stale_ms").value)
+            self._max_run_tick_gap_ms = float(self.get_parameter("max_run_tick_gap_ms").value)
             self._flight_log_path = str(self.get_parameter("flight_log_path").value).strip()
             self._hsr_source = str(self.get_parameter("hsr_source").value).strip().lower()
             self._hsr_topic = str(self.get_parameter("hsr_topic").value).strip()
@@ -620,10 +646,28 @@ if ROS2_AVAILABLE:
                 raise ValueError(
                     f"Invalid configuration: lidar_stale_ms must be positive and finite, got {self._lidar_stale_ms!r}"
                 )
+            if not math.isfinite(self._max_run_tick_gap_ms) or (
+                self._max_run_tick_gap_ms < 0.0 and self._max_run_tick_gap_ms != -1.0
+            ):
+                raise ValueError(
+                    "Invalid configuration: max_run_tick_gap_ms must be -1.0 (auto), 0.0 (disabled), "
+                    f"or a positive finite number, got {self._max_run_tick_gap_ms!r}"
+                )
 
             self._t_react_us = int(round(self._t_react_ms * 1_000))
             self._lidar_period_us = int(round(self._lidar_period_ms * 1_000))
             self._lidar_stale_us = int(round(self._lidar_stale_ms * 1_000))
+            if self._max_run_tick_gap_ms == -1.0:
+                self._max_run_tick_gap_us = max(DEFAULT_MAX_RUN_TICK_GAP_US, 3 * dt_us)
+            else:
+                self._max_run_tick_gap_us = int(round(self._max_run_tick_gap_ms * 1_000))
+
+            if self._max_run_tick_gap_us > 0 and self._max_run_tick_gap_us < 2 * dt_us:
+                min_run_gap_ms = (2 * dt_us) / 1000.0
+                raise ValueError(
+                    f"Invalid configuration: max_run_tick_gap_ms ({self._max_run_tick_gap_ms} ms) must be "
+                    f"0.0 (disabled) or >= 2 * dt ({min_run_gap_ms:.1f} ms)."
+                )
 
             # GateParams safety invariant: t_stale_us >= 2 * lidar_period_us + dt_us
             if self._lidar_stale_us < 2 * self._lidar_period_us + dt_us:
@@ -657,6 +701,7 @@ if ROS2_AVAILABLE:
                 lidar_period_us=self._lidar_period_us,
                 t_stale_us=self._lidar_stale_us,
                 standstill_required=self._standstill_required,
+                max_run_tick_gap_us=self._max_run_tick_gap_us,
             )
             self._lidar_pipeline = create_lidar_pipeline(
                 n_samples=self._lidar_n_expected,
@@ -752,6 +797,7 @@ if ROS2_AVAILABLE:
                 f"QERRA Supervisory Gate Node v{NODE_VERSION} initialized. "
                 f"Cmd in/out: {self._cmd_vel_in_type} -> {self._cmd_vel_out_type} | "
                 f"Tick: {timer_period_s * 1000:.1f} ms | "
+                f"Run tick gap: {self._max_run_tick_gap_us / 1000.0:.1f} ms ({self._max_run_tick_gap_us} us) | "
                 f"Lidar: {self._lidar_n_expected} beams, T={self._lidar_period_ms:.1f} ms, Stale={self._lidar_stale_ms:.1f} ms | "
                 f"t_react: {self._t_react_ms:.1f} ms ({self._t_react_us} us) | "
                 f"Standstill required: {self._standstill_required} | "
@@ -769,14 +815,24 @@ if ROS2_AVAILABLE:
             """
             return self.get_clock().now().nanoseconds // 1_000
 
-        def _publish_cmd_safe(self, linear_x: float, angular_z: float) -> None:
+        def _publish_cmd_safe(
+            self,
+            linear_x: float,
+            angular_z: float,
+            *,
+            stamp_us: Optional[int] = None,
+        ) -> None:
             """Publishes safe velocities formatted as Twist or TwistStamped."""
             if not rclpy.ok() or self._pub_cmd_safe is None:
                 return
             try:
                 if self._cmd_vel_out_type == "twist_stamped":
                     msg = TwistStamped()
-                    msg.header.stamp = self.get_clock().now().to_msg()
+                    if stamp_us is not None:
+                        msg.header.stamp.sec = int(stamp_us // 1_000_000)
+                        msg.header.stamp.nanosec = int((stamp_us % 1_000_000) * 1_000)
+                    else:
+                        msg.header.stamp = self.get_clock().now().to_msg()
                     msg.header.frame_id = ""
                     msg.twist.linear.x = float(linear_x)
                     msg.twist.angular.z = float(angular_z)
@@ -884,6 +940,7 @@ if ROS2_AVAILABLE:
                     t_react_us=self._t_react_us,
                     lidar_stale_us=self._lidar_stale_us,
                     lidar_period_us=self._lidar_period_us,
+                    max_run_tick_gap_us=self._max_run_tick_gap_us,
                     flight_log_active=(self._flight_logger is not None),
                     flight_log_seq=(self._flight_logger.seq if self._flight_logger else None),
                     log_write_failed=self._log_write_failed,
@@ -986,7 +1043,21 @@ if ROS2_AVAILABLE:
                 if not rclpy.ok():
                     return
 
-                self._publish_cmd_safe(safe_linear_x, safe_angular_z)
+                # Skip stale nonzero publish if stalled mid-tick between now_us and publish;
+                # also stamp TwistStamped with decision time now_us so controllers enforce cmd_vel_timeout.
+                gap_limit_us = (
+                    self._max_run_tick_gap_us if self._max_run_tick_gap_us > 0 else self._params.t_watch_us
+                )
+                publish_elapsed_us = self._get_ros_time_us() - now_us
+                if (safe_linear_x != 0.0 or safe_angular_z != 0.0) and (
+                    publish_elapsed_us < 0 or publish_elapsed_us > gap_limit_us
+                ):
+                    self.get_logger().warn(
+                        f"Skipped stale nonzero publish after mid-tick stall "
+                        f"({publish_elapsed_us} us > {gap_limit_us} us)."
+                    )
+                else:
+                    self._publish_cmd_safe(safe_linear_x, safe_angular_z, stamp_us=now_us)
 
                 # Publish diagnostic state telemetry
                 state_msg = String()
@@ -996,6 +1067,7 @@ if ROS2_AVAILABLE:
                     t_react_us=self._t_react_us,
                     lidar_stale_us=self._lidar_stale_us,
                     lidar_period_us=self._lidar_period_us,
+                    max_run_tick_gap_us=self._max_run_tick_gap_us,
                     flight_log_active=(self._flight_logger is not None),
                     flight_log_seq=(self._flight_logger.seq if self._flight_logger else None),
                     log_write_failed=self._log_write_failed,
@@ -1013,7 +1085,19 @@ if ROS2_AVAILABLE:
                     fault_latched=False,
                     fault_reason=None,
                 )
-                self._pub_state.publish(state_msg)
+
+                # Re-measure elapsed time just before publishing /gate/state so a freeze
+                # between command publish and state publish does not emit a stale RUN frame.
+                # Only Mode.RUN frames are skipped; late TRIPPED/AWAITING_RESET still publish.
+                state_elapsed_us = self._get_ros_time_us() - now_us
+                effective_mode = Mode.TRIPPED if self._log_write_failed else self._state.mode
+                if should_skip_stale_run_state(effective_mode, state_elapsed_us, gap_limit_us):
+                    self.get_logger().warn(
+                        f"Skipped stale RUN state publish after mid-tick stall "
+                        f"({state_elapsed_us} us > {gap_limit_us} us)."
+                    )
+                else:
+                    self._pub_state.publish(state_msg)
 
             except Exception as exc:
                 if not rclpy.ok():
